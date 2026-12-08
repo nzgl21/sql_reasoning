@@ -29,19 +29,12 @@ class ModelConfig(BaseModel):
 class LoRaConfig(BaseModel):
     """Конфигурация параметров LoRA (Low-Rank Adaptation) для PEFT."""
     
-    r: int = Field(
-        default=16,
-        ge=1,
-        le=256,
-    )
+    r: int = Field(default=16)
     lora_alpha: int = Field(
         default=32,
-        ge=1,
     )
     lora_dropout: float = Field(
         default=0.05,
-        ge=0.0,
-        le=1.0,
     )
     bias: Literal["none", "all", "lora_only"] = Field(
         default="none",

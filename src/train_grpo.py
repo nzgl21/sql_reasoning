@@ -2,29 +2,37 @@ from pathlib import Path
 import torch
 from datasets import load_from_disk
 from trl.trainer import GRPOTrainer, GRPOConfig
-
+from tools import get_first_three_rows, check_sql_correctness
 
 from config import PROJECT_PATH
 from model import base_model, peft_config, tokenizer
 from reward import execution_reward, format_reward, syntax_reward
 
 
+
+SYSTEM_PROMPT = """
+Ты эксперт по написанию SQL запросов на sqlite.
+При необходимости пользуйся tools. Прежде чем дать ответ, проверь его корректность.
+Если не хватает данных, то обратись к базе с помощью tool.
+Верни итоговый SQL запрос в ```sql ...``` .
+"""
+
+database_dir = PROJECT_PATH / "data" / "raw" / "spider_data" / "database"
+
 def format_prompt(example: dict) -> dict:
     """Форматирует диалог в виде system и user сообщений."""
+    db_path = database_dir / example['db_id'] / f"{example['db_id']}.sqlite"
     return {
         "prompt": [
             {
                 "role": "system",
-                "content": (
-                    "Ты эксперт по SQL. Прежде чем писать код ты думаешь."
-                    "Сначала пиши свои рамышления внутри тэгов <think> и </think>. "
-                    "Дальше пиши финальный код SQL вннутри ```sql и ```."
-                ),
+                "content": SYSTEM_PROMPT
             },
             {
                 "role": "user",
                 "content": (
                     f"### Database Schema:\n{example['sql_context']}\n\n"
+                    f'Data Base Path: {db_path}'
                     f"### Question:\n{example['question']}"
                 ),
             },
@@ -58,7 +66,7 @@ def main():
         f"CUDA: {'🟢 OK' if is_cuda else '🔴 No'} | "
         f"BF16: {'✅' if use_bf16 else '❌'} | "
         f"FP16: {'✅' if use_fp16 else '❌'}"
-    )    
+    )
 
     training_args = GRPOConfig(
         output_dir=str(output_dir),
@@ -66,9 +74,9 @@ def main():
         beta=0.04,                        # Коэффициент регуляризации KL-дивергенции
         num_generations=4,                # G: количество генерируемых вариантов на 1 вопрос
         temperature=0.8,                  # Разнообразие в рассуждениях
-        max_completion_length=1024,
-        per_device_train_batch_size=1,
-        gradient_accumulation_steps=32,   # Эффективный размер батча = 1 * 8 * 4 = 32 ответа
+        max_completion_length=2000,
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=8,   
         num_train_epochs=1,
         warmup_steps=0.1,
         logging_steps=1,
@@ -78,8 +86,9 @@ def main():
         run_name="first_run",
         report_to="tensorboard",
         max_steps=100,
-        
-        loss_type = "cispo"
+        max_grad_norm=1.0,
+        log_completions=True,
+        num_completions_to_print=4,
     )
 
     # 4. Инициализация тренера GRPO с функциями наград
@@ -90,7 +99,8 @@ def main():
         args=training_args,
         train_dataset=dataset,
         peft_config=peft_config,
-
+        processing_class=tokenizer,
+        tools=[get_first_three_rows, check_sql_correctness],
     )
 
     # 5. Запуск обучения

@@ -16,7 +16,7 @@ def to_text(completion: Any) -> str:
         return completion
     if isinstance(completion, list):
         if len(completion) > 0 and isinstance(completion[0], dict) and "content" in completion[0]:
-            return completion[0]["content"]
+            return completion[-1]["content"]
         return " ".join(str(c) for c in completion)
     if isinstance(completion, dict) and "content" in completion:
         return completion["content"]
@@ -111,53 +111,150 @@ def match_results(pred_rows: list[tuple], gold_rows: list[tuple]) -> bool:
     return False
 
 
+import re
+from typing import Any
+from pathlib import Path
+
+def _extract_message_text(msg: dict) -> str:
+    """Склеивает content и tool_calls сообщения в текст для анализа."""
+    parts = []
+    content = msg.get("content")
+    if content:
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(block.get("text", ""))
+                elif isinstance(block, str):
+                    parts.append(block)
+    # tool_calls тоже добавляем — вдруг модель не написала финальный SQL,
+    # но хотя бы сделала корректный вызов
+    for tc in (msg.get("tool_calls") or []):
+        fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            parts.append(args)
+        elif isinstance(args, dict):
+            import json
+            parts.append(json.dumps(args, ensure_ascii=False))
+    return "\n".join(parts)
+
+
+def extract_final_sql(completion: Any) -> str | None:
+    """Извлекает финальный SQL из последнего assistant-сообщения без tool_calls.
+    
+    Поддерживает:
+    - completion как str (без tools)
+    - completion как list[dict] (с tools)
+    - блоки ```sql ... ```, ``` ... ```, inline `...`
+    """
+    # --- 1. Определяем "финальный текст" ---
+    text = None
+    
+    if isinstance(completion, str):
+        text = completion
+    elif isinstance(completion, list):
+        # Идём с конца: ищем последнее assistant-сообщение БЕЗ tool_calls
+        for msg in reversed(completion):
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") != "assistant":
+                continue
+            if msg.get("tool_calls"):
+                continue  # это промежуточный шаг, пропускаем
+            text = _extract_message_text(msg)
+            if text and text.strip():
+                break
+        # Если не нашли — траектория не дошла до финального ответа
+        if not text or not text.strip():
+            return None
+    else:
+        return None
+
+    # --- 2. Извлекаем SQL ---
+    # Приоритет 1: ```sql ... ```
+    m = re.search(r"```sql\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    if m:
+        sql = m.group(1).strip()
+        if sql:
+            return _clean_sql(sql)
+    
+    # Приоритет 2: ``` ... ```
+    m = re.search(r"```\s*(.*?)```", text, re.DOTALL)
+    if m:
+        sql = m.group(1).strip()
+        if sql and sql.upper().lstrip().startswith(("SELECT", "WITH")):
+            return _clean_sql(sql)
+    
+    # Приоритет 3: inline `...`
+    for m in re.finditer(r"`([^`\n]+)`", text):
+        cand = m.group(1).strip()
+        if cand.upper().lstrip().startswith(("SELECT", "WITH")):
+            return _clean_sql(cand)
+    
+    return None
+
+
+def _clean_sql(sql: str) -> str:
+    """Убирает trailing ';' и лишние пробелы/переносы."""
+    sql = sql.strip()
+    while sql.endswith(";"):
+        sql = sql[:-1].rstrip()
+    return sql
+
+
 def execution_reward(
-    completions: list[Any], query: list[str], db_id: list[str], **kwargs
+    completions: list[Any],
+    query: list[str],
+    db_id: list[str],
+    **kwargs,
 ) -> list[float]:
-    """Главная награда: проверка корректности выполнения SQL на реальной базе."""
-    rewards = []
+    """Награда за корректное выполнение SQL на реальной базе SQLite.
+    
+    Корректность определяется сравнением результатов выполнения (а не текста)
+    предсказанного и эталонного запросов.
+    """
     database_dir = PROJECT_PATH / "data" / "raw" / "spider_data" / "database"
+    rewards: list[float] = []
     
-    
-
     for completion, gold_sql, d_id in zip(completions, query, db_id):
-        raw_text = to_text(completion)
-        pred_sql = extract_sql_from_completion(raw_text)
+        # 1. Извлекаем SQL из финального ответа
+        pred_sql = extract_final_sql(completion)
+        if not pred_sql:
+            rewards.append(0.0)
+            continue
+        print(pred_sql, gold_sql)
+        # 2. Проверяем существование базы
         db_path = database_dir / d_id / f"{d_id}.sqlite"
-        
-        
-
         if not db_path.exists():
             rewards.append(0.0)
             continue
-
-        # 1. Выполняем эталонный запрос
+        
+        # 3. Выполняем эталон
         gold_res, gold_err = execute_sql_safely(db_path, gold_sql)
         if gold_err is not None:
-            print("Ошибка")
             rewards.append(0.0)
             continue
-
-        # 2. Выполняем запрос модели
+        
+        # 4. Выполняем предсказание
         pred_res, pred_err = execute_sql_safely(db_path, pred_sql)
-
-        # 3. Сравниваем результаты (с учетом подмножества столбцов)
-        if pred_err is None and match_results(pred_res, gold_res):
+        if pred_err is not None:
+            rewards.append(0.0)
+            continue
+        
+        # 5. Сравниваем результаты
+        if match_results(pred_res, gold_res):
             rewards.append(1.0)
         else:
-            print("Ошибка в совпадении")
-            print("LLM: ", pred_sql)
-            print("Эталон: ", gold_sql)
-            print("----------------------------")
             rewards.append(0.0)
-    print(rewards)
+    
     return rewards
-
 
 def format_reward(completions: list[Any], **kwargs) -> list[float]:
     """Награда за соблюдение формата рассуждений (<think>...</think> и ```sql...```)."""
     rewards = []
-    pattern = r"<think>.*?</think>\s*```sql.*?```"
+    pattern = r"```sql.*?```"
     for completion in completions:
         raw_text = to_text(completion)
         if re.search(pattern, raw_text.strip(), re.DOTALL):
@@ -177,6 +274,5 @@ def syntax_reward(completions: list[Any], **kwargs) -> list[float]:
             sqlglot.parse_one(pred_sql)
             rewards.append(0.1)
         except Exception as e:
-            print(e)
             rewards.append(0.0)
     return rewards
